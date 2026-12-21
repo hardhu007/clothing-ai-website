@@ -1,0 +1,32 @@
+
+# Private credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+venv/
+
+# Dataset
+dataset/
+
+# VS Code settings
+.vscode/
+
+# Model backups and old models
+best_clothing_model.keras
+best_clothing_model_backup.keras
+best_clothing_model_v2.keras
+improved_clothing_model.keras
+fashion_mnist_model.keras
+
+# Old training and backup scripts
+streamlit_app_backup.py
+streamlit_app_updated.py
+train_model_backup.py

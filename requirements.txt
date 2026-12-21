@@ -1,0 +1,8 @@
+
+streamlit==1.68.0
+tensorflow==2.22.0
+numpy==2.5.5
+Pillow==13.0.0
+supabase==2.34.3
+python-dotenv==1.2.4
+streamlit-js-eval==1.0.0
