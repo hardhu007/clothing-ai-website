@@ -53,14 +53,17 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     st.stop()
 
 
-class PersistentPKCEStorage(SyncSupportedStorage):
-    """Share only the short-lived PKCE verifier between local browser tabs."""
+class FlowPKCEStorage(SyncSupportedStorage):
+    """Persist a PKCE verifier in a database unique to one recovery request."""
 
-    def __init__(self):
+    def __init__(self, storage_id: str):
+        # Validate the ID before using it in a filename. Recovery IDs are
+        # generated with uuid.uuid4().hex and returned in the recovery URL.
+        self.storage_id = uuid.UUID(str(storage_id)).hex
         self._memory = {}
         app_folder = Path.home() / ".ai_clothing_recognizer"
         app_folder.mkdir(parents=True, exist_ok=True)
-        self._database_path = app_folder / "supabase_pkce.sqlite3"
+        self._database_path = app_folder / f"supabase_pkce_{self.storage_id}.sqlite3"
         with sqlite3.connect(self._database_path, timeout=10) as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS auth_storage ("
@@ -96,8 +99,12 @@ class PersistentPKCEStorage(SyncSupportedStorage):
         self._memory.pop(key, None)
 
 
-def new_supabase_client():
-    options = SyncClientOptions(storage=PersistentPKCEStorage())
+def new_supabase_client(storage_id=None):
+    if storage_id is None:
+        storage_id = st.session_state.setdefault(
+            "_default_pkce_storage_id", uuid.uuid4().hex
+        )
+    options = SyncClientOptions(storage=FlowPKCEStorage(str(storage_id)))
     return create_client(SUPABASE_URL, SUPABASE_KEY, options=options)
 
 
@@ -163,9 +170,8 @@ for key, default in {
         st.session_state[key] = default
 
 
-# PKCE recovery redirects back with ?code=... . The shared storage above
-# lets this new browser tab retrieve the verifier created when the email
-# was requested in the original tab.
+# Each recovery request has its own random ID. The ID returns in the URL,
+# allowing the callback to retrieve only that request's PKCE verifier.
 if not st.session_state.recovery_mode and not st.session_state.access_token:
     recovery_code = st.query_params.get("code")
     auth_error = st.query_params.get("error_description")
@@ -175,10 +181,17 @@ if not st.session_state.recovery_mode and not st.session_state.access_token:
         st.query_params.clear()
     elif recovery_code:
         try:
-            recovery_client = new_supabase_client()
+            recovery_id = st.query_params.get("recovery_id")
+            if not recovery_id:
+                raise RuntimeError(
+                    "The recovery link is missing its recovery ID. Please request a new link."
+                )
+            recovery_id = uuid.UUID(str(recovery_id)).hex
+            recovery_redirect_url = f"{APP_REDIRECT_URL.rstrip('/')}?recovery_id={recovery_id}"
+            recovery_client = new_supabase_client(recovery_id)
             auth_response = recovery_client.auth.exchange_code_for_session({
                 "auth_code": str(recovery_code),
-                "redirect_to": APP_REDIRECT_URL,
+                "redirect_to": recovery_redirect_url,
             })
 
             if not auth_response.session:
@@ -484,10 +497,14 @@ with st.sidebar:
                     st.error("Please enter your email address.")
                 else:
                     try:
-                        auth_client = new_supabase_client()
+                        recovery_id = uuid.uuid4().hex
+                        recovery_redirect_url = (
+                            f"{APP_REDIRECT_URL.rstrip('/')}?recovery_id={recovery_id}"
+                        )
+                        auth_client = new_supabase_client(recovery_id)
                         auth_client.auth.reset_password_for_email(
                             recovery_email.strip(),
-                            options={"redirect_to": APP_REDIRECT_URL}
+                            options={"redirect_to": recovery_redirect_url}
                         )
                         st.success(
                             "If an account exists for that email, a password recovery link has been sent. "
