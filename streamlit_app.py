@@ -1,7 +1,6 @@
 import os
 import uuid
 import json
-import sqlite3
 from pathlib import Path
 
 import streamlit as st
@@ -10,8 +9,6 @@ import numpy as np
 from PIL import Image
 from dotenv import load_dotenv
 from supabase import create_client
-from supabase.lib.client_options import SyncClientOptions
-from supabase_auth import SyncSupportedStorage
 
 
 # =====================================================
@@ -53,59 +50,9 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     st.stop()
 
 
-class FlowPKCEStorage(SyncSupportedStorage):
-    """Persist a PKCE verifier in a database unique to one recovery request."""
-
-    def __init__(self, storage_id: str):
-        # Validate the ID before using it in a filename. Recovery IDs are
-        # generated with uuid.uuid4().hex and returned in the recovery URL.
-        self.storage_id = uuid.UUID(str(storage_id)).hex
-        self._memory = {}
-        app_folder = Path.home() / ".ai_clothing_recognizer"
-        app_folder.mkdir(parents=True, exist_ok=True)
-        self._database_path = app_folder / f"supabase_pkce_{self.storage_id}.sqlite3"
-        with sqlite3.connect(self._database_path, timeout=10) as connection:
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS auth_storage ("
-                "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-            )
-
-    def get_item(self, key: str) -> str | None:
-        if key.endswith("-code-verifier"):
-            with sqlite3.connect(self._database_path, timeout=10) as connection:
-                row = connection.execute(
-                    "SELECT value FROM auth_storage WHERE key = ?", (key,)
-                ).fetchone()
-            return row[0] if row else None
-        return self._memory.get(key)
-
-    def set_item(self, key: str, value: str) -> None:
-        if key.endswith("-code-verifier"):
-            with sqlite3.connect(self._database_path, timeout=10) as connection:
-                connection.execute(
-                    "INSERT INTO auth_storage (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, value),
-                )
-        else:
-            self._memory[key] = value
-
-    def remove_item(self, key: str) -> None:
-        if key.endswith("-code-verifier"):
-            with sqlite3.connect(self._database_path, timeout=10) as connection:
-                connection.execute(
-                    "DELETE FROM auth_storage WHERE key = ?", (key,)
-                )
-        self._memory.pop(key, None)
-
-
-def new_supabase_client(storage_id=None):
-    if storage_id is None:
-        storage_id = st.session_state.setdefault(
-            "_default_pkce_storage_id", uuid.uuid4().hex
-        )
-    options = SyncClientOptions(storage=FlowPKCEStorage(str(storage_id)))
-    return create_client(SUPABASE_URL, SUPABASE_KEY, options=options)
+def new_supabase_client():
+    """Create a standard Supabase client; sessions are restored from Streamlit state."""
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
 # =====================================================
@@ -170,28 +117,28 @@ for key, default in {
         st.session_state[key] = default
 
 
-# Each recovery request has its own random ID. The ID returns in the URL,
-# allowing the callback to retrieve only that request's PKCE verifier.
+# Password recovery uses Supabase's token-hash verification flow.
+# The Reset Password email template must send token_hash and type=recovery
+# directly to APP_REDIRECT_URL.
 if not st.session_state.recovery_mode and not st.session_state.access_token:
-    recovery_code = st.query_params.get("code")
+    token_hash = st.query_params.get("token_hash")
     auth_error = st.query_params.get("error_description")
 
     if auth_error:
         st.session_state.recovery_link_error = str(auth_error)
         st.query_params.clear()
-    elif recovery_code:
+    elif token_hash:
         try:
-            recovery_id = st.query_params.get("recovery_id")
-            if not recovery_id:
+            recovery_type = st.query_params.get("type", "recovery")
+            if recovery_type != "recovery":
                 raise RuntimeError(
-                    "The recovery link is missing its recovery ID. Please request a new link."
+                    "This link is not a password-recovery link. Please use the Reset Password email."
                 )
-            recovery_id = uuid.UUID(str(recovery_id)).hex
-            recovery_redirect_url = f"{APP_REDIRECT_URL.rstrip('/')}?recovery_id={recovery_id}"
-            recovery_client = new_supabase_client(recovery_id)
-            auth_response = recovery_client.auth.exchange_code_for_session({
-                "auth_code": str(recovery_code),
-                "redirect_to": recovery_redirect_url,
+
+            recovery_client = new_supabase_client()
+            auth_response = recovery_client.auth.verify_otp({
+                "token_hash": str(token_hash),
+                "type": "recovery",
             })
 
             if not auth_response.session:
@@ -200,8 +147,9 @@ if not st.session_state.recovery_mode and not st.session_state.access_token:
             st.session_state.access_token = auth_response.session.access_token
             st.session_state.refresh_token = auth_response.session.refresh_token
             st.session_state.recovery_mode = True
+            st.session_state.recovery_link_error = None
 
-            # Remove the one-time code from the address bar after exchange.
+            # Remove the one-time token from the address bar after verification.
             st.query_params.clear()
             st.rerun()
         except Exception as error:
@@ -497,14 +445,10 @@ with st.sidebar:
                     st.error("Please enter your email address.")
                 else:
                     try:
-                        recovery_id = uuid.uuid4().hex
-                        recovery_redirect_url = (
-                            f"{APP_REDIRECT_URL.rstrip('/')}?recovery_id={recovery_id}"
-                        )
-                        auth_client = new_supabase_client(recovery_id)
+                        auth_client = new_supabase_client()
                         auth_client.auth.reset_password_for_email(
                             recovery_email.strip(),
-                            options={"redirect_to": recovery_redirect_url}
+                            options={"redirect_to": APP_REDIRECT_URL}
                         )
                         st.success(
                             "If an account exists for that email, a password recovery link has been sent. "
